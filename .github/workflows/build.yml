@@ -1,0 +1,403 @@
+name: Build UltronX APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Create debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Patch source for UltronX
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, pathlib
+
+          ROOT = pathlib.Path(".").resolve()
+          REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          if "/" not in REPO:
+              print("FATAL: GITHUB_REPOSITORY is not set")
+              sys.exit(1)
+          OWNER = REPO.split("/")[0]
+
+          SKIP_DIRS = {".git", "build", ".gradle", ".idea", ".github"}
+          DEV_TEXT = ["Aryan Sharma", "CosmicIsAryan", "Amritesh Khare", "Arya VL", "convx.aryavl.com"]
+          LIT = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+          LOG = []
+
+          def log(msg):
+              LOG.append(msg)
+              print(msg)
+
+          def rel(p):
+              return p.relative_to(ROOT).as_posix()
+
+          def walk(exts):
+              for dp, dn, fn in os.walk(ROOT):
+                  dn[:] = [d for d in dn if d not in SKIP_DIRS]
+                  for f in fn:
+                      p = pathlib.Path(dp) / f
+                      if p.suffix in exts:
+                          yield p
+
+          def code_chars(src, start=0):
+              i, n = start, len(src)
+              while i < n:
+                  c = src[i]
+                  if src.startswith("//", i):
+                      j = src.find("\n", i)
+                      i = n if j < 0 else j
+                      continue
+                  if src.startswith("/*", i):
+                      j = src.find("*/", i + 2)
+                      i = n if j < 0 else j + 2
+                      continue
+                  if src.startswith('"""', i):
+                      j = src.find('"""', i + 3)
+                      i = n if j < 0 else j + 3
+                      continue
+                  if c == '"':
+                      j = i + 1
+                      while j < n and src[j] != '"' and src[j] != "\n":
+                          j += 2 if src[j] == "\\" else 1
+                      i = j + 1
+                      continue
+                  if c == "'":
+                      j = i + 1
+                      if j < n and src[j] == "\\":
+                          j += 2
+                      else:
+                          j += 1
+                      if j < n and src[j] == "'":
+                          i = j + 1
+                          continue
+                      i += 1
+                      continue
+                  yield i, c
+                  i += 1
+
+          def balanced(src):
+              stack = []
+              pair = {")": "(", "}": "{"}
+              for _, c in code_chars(src):
+                  if c in "({":
+                      stack.append(c)
+                  elif c in ")}":
+                      if not stack or stack[-1] != pair[c]:
+                          return False
+                      stack.pop()
+              return not stack
+
+          def match_close(src, open_idx):
+              depth = 0
+              for i, c in code_chars(src, open_idx):
+                  if c in "({":
+                      depth += 1
+                  elif c in ")}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+              return -1
+
+          def rm_enclosing(s, anchor, label):
+              a = s.find(anchor)
+              if a < 0:
+                  log(f"MISS {label}: anchor not found")
+                  return s
+              code = {i for i, _ in code_chars(s)}
+              p, found = a - 1, -1
+              while p >= 0:
+                  if s[p] == "(" and p in code and match_close(s, p) > a:
+                      found = p
+                      break
+                  p -= 1
+              if found < 0:
+                  log(f"MISS {label}: no enclosing call")
+                  return s
+              st = found
+              while st > 0 and (s[st - 1].isalnum() or s[st - 1] == "_"):
+                  st -= 1
+              end = match_close(s, found) + 1
+              while end < len(s) and s[end] in " \t":
+                  end += 1
+              if end < len(s) and s[end] == ",":
+                  end += 1
+              ls = s.rfind("\n", 0, st) + 1
+              le = s.find("\n", end)
+              le = len(s) if le < 0 else le + 1
+              log(f"OK   {label}")
+              return s[:ls] + s[le:]
+
+          def rm_block(s, marker, label):
+              a = s.find(marker)
+              if a < 0:
+                  log(f"MISS {label}")
+                  return s
+              b = s.find("{", a)
+              close = match_close(s, b) if b >= 0 else -1
+              if close < 0:
+                  log(f"MISS {label}: unmatched braces")
+                  return s
+              ls = s.rfind("\n", 0, a) + 1
+              le = s.find("\n", close)
+              le = len(s) if le < 0 else le + 1
+              log(f"OK   {label}")
+              return s[:ls] + s[le:]
+
+          def rm_lines(s, subs, label):
+              out, hit = [], 0
+              for line in s.split("\n"):
+                  if any(x in line for x in subs):
+                      hit += 1
+                      continue
+                  out.append(line)
+              log(f"OK   {label}: {hit} line(s)" if hit else f"MISS {label}")
+              return "\n".join(out)
+
+          def _lit(m):
+              t = m.group(0)
+              if t == '"convx"':
+                  return '"ultronx"'
+              if t.startswith('"convx://'):
+                  t = '"ultronx://' + t[len('"convx://'):]
+              return t.replace("Convx", "UltronX")
+
+          def brand_kt(s):
+              s = s.replace("cosmictaserdev-creator/Convx", REPO)
+              s = s.replace("cosmictaserdev-creator/convx", REPO)
+              s = s.replace("cosmictaserdev-creator", OWNER)
+              for n in DEV_TEXT:
+                  s = s.replace(n, "")
+              return LIT.sub(_lit, s)
+
+          def brand_xml(s):
+              s = s.replace("cosmictaserdev-creator/Convx", REPO)
+              s = s.replace("cosmictaserdev-creator/convx", REPO)
+              s = s.replace("cosmictaserdev-creator", OWNER)
+              for n in DEV_TEXT:
+                  s = s.replace(n, "")
+              return s.replace("Convx", "UltronX")
+
+          def blank_donation(s):
+              def f(m):
+                  t = m.group(0)
+                  return '""' if re.search(r"http|upi|@", t) else t
+              return LIT.sub(f, s)
+
+          def add_permissions(s):
+              marker = "super.onCreate(savedInstanceState)"
+              i = s.find(marker)
+              if i < 0:
+                  log("MISS MainActivity: onCreate marker")
+                  return s
+              ln = s.find("\n", i) + 1
+              block = """
+                  run {
+                      val needed = mutableListOf<String>()
+                      if (android.os.Build.VERSION.SDK_INT >= 33) {
+                          needed += android.Manifest.permission.POST_NOTIFICATIONS
+                          needed += android.Manifest.permission.READ_MEDIA_AUDIO
+                      } else {
+                          needed += android.Manifest.permission.READ_EXTERNAL_STORAGE
+                      }
+                      val missing = needed.filter {
+                          androidx.core.content.ContextCompat.checkSelfPermission(this, it) !=
+                              android.content.pm.PackageManager.PERMISSION_GRANTED
+                      }
+                      if (missing.isNotEmpty()) {
+                          androidx.core.app.ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
+                      }
+                  }
+          """
+              log("OK   MainActivity: startup permissions")
+              return s[:ln] + block + s[ln:]
+
+          def play_intro_on_launch(s):
+              old = "intent.getBooleanExtra(EXTRA_PLAY_INTRO, false)"
+              new = "(intent.getBooleanExtra(EXTRA_PLAY_INTRO, false) || intent.action == android.content.Intent.ACTION_MAIN)"
+              if old in s:
+                  log("OK   MainActivity: intro plays on launcher start")
+                  return s.replace(old, new)
+              log("MISS MainActivity: intro flag line")
+              return s
+
+          def edit_kt(r, s):
+              if r.endswith("ui/screens/settings/UpdateSettings.kt"):
+                  s = rm_enclosing(s, "title = stringResource(R.string.changelog),", "Update Settings: changelog and commits")
+                  s = s.replace('Text("$arch - $variant")', 'Text("Edit by Jibon")')
+              elif r.endswith("ui/screens/settings/SettingsHubs.kt"):
+                  s = rm_lines(s, ['route("settings/changelog")', 'route("settings/integrations/discord")'], "Settings hub links")
+              elif r.endswith("ui/screens/settings/SearchableSettings.kt"):
+                  s = rm_lines(s, [
+                      '"settings/changelog"', '"settings/commits"',
+                      '"settings/integrations/discord"', '"settings/discord/login"',
+                      "R.string.changelog", "R.string.commits",
+                      "enable_discord_rpc", "discord_use_details", "discord_advanced_mode",
+                  ], "Search entries")
+              elif r.endswith("integrations/IntegrationScreen.kt"):
+                  s = rm_enclosing(s, "title = { Text(stringResource(R.string.discord_integration)) },", "Integrations: Discord card")
+              elif r.endswith("ui/screens/settings/AboutScreen.kt"):
+                  s = rm_enclosing(s, "title = stringResource(R.string.developer_section),", "About: developer section")
+                  s = rm_enclosing(s, "title = stringResource(R.string.community_section),", "About: community section")
+                  s = rm_enclosing(s, "title = stringResource(R.string.support_section),", "About: support section")
+                  s = rm_enclosing(s, "title = { Text(stringResource(R.string.license)) },", "About: license item")
+                  s = rm_lines(s, ["constants.Donation"], "About: donation imports")
+                  s = s.replace("stringResource(R.string.convx_title)", '"UltronX"')
+                  s = s.replace('"v${BuildConfig.VERSION_NAME} • ${stringResource(if (BuildConfig.IS_NIGHTLY) R.string.build_nightly else R.string.build_stable)}"', '"Edit by Jibon"')
+                  log("OK   About: UltronX title and Edit by Jibon line")
+              elif r.endswith("ui/screens/settings/AccountSettingsScreen.kt"):
+                  s = rm_enclosing(s, "title = stringResource(R.string.advanced_login),", "Account: login with token")
+                  s = rm_enclosing(s, "title = stringResource(R.string.listenbrainz_scrobbling),", "Account: ListenBrainz")
+                  s = rm_enclosing(s, "title = stringResource(R.string.integrations),", "Account: integrations")
+              elif r.endswith("ui/screens/NavigationBuilder.kt"):
+                  for m in [
+                      'sharedComposable("settings/integrations/discord")',
+                      'sharedComposable("settings/discord/login")',
+                      'sharedComposable("settings/changelog")',
+                      'sharedComposable("settings/commits")',
+                  ]:
+                      s = rm_block(s, m, m)
+                  s = rm_lines(s, [
+                      "settings.DiscordLoginScreen", "integrations.DiscordSettings",
+                      "core.changelog.ChangelogScreen", "commitscreen.CommitScreen",
+                  ], "Navigation imports")
+              elif r.endswith("constants/Donation.kt"):
+                  s = blank_donation(s)
+                  log("OK   Donation links blanked")
+              elif r.endswith("kotlin/com/convx/music/MainActivity.kt"):
+                  s = add_permissions(s)
+                  s = play_intro_on_launch(s)
+              return brand_kt(s)
+
+          def edit_xml(r, s):
+              if r.endswith("AndroidManifest.xml"):
+                  s = s.replace('android:targetActivity=".WelcomeActivity"', 'android:targetActivity=".MainActivity"')
+                  s = s.replace('android:scheme="convx"', 'android:scheme="ultronx"')
+                  if "convx.aryavl.com" in s:
+                      s = rm_lines(s, ["convx.aryavl.com"], "Manifest developer host")
+              return brand_xml(s)
+
+          def main():
+              wf = ROOT / ".github" / "workflows" / "discord-notify.yml"
+              if wf.exists():
+                  wf.unlink()
+                  log("DELETED .github/workflows/discord-notify.yml")
+
+              for p in list(walk({".kt"})):
+                  r = rel(p)
+                  try:
+                      s = p.read_text(encoding="utf-8")
+                  except Exception:
+                      continue
+                  s2 = edit_kt(r, s)
+                  if s2 == s:
+                      continue
+                  if balanced(s) and not balanced(s2):
+                      log(f"REVERTED (brace mismatch) {r}")
+                      continue
+                  p.write_text(s2, encoding="utf-8")
+                  log(f"PATCHED {r}")
+
+              for p in list(walk({".xml"})):
+                  r = rel(p)
+                  if "/res/" not in "/" + r and not r.endswith("AndroidManifest.xml"):
+                      continue
+                  try:
+                      s = p.read_text(encoding="utf-8")
+                  except Exception:
+                      continue
+                  s2 = edit_xml(r, s)
+                  if s2 != s:
+                      p.write_text(s2, encoding="utf-8")
+                      log(f"PATCHED {r}")
+
+              forbid = ["cosmictaserdev", "aryavl", "Aryan Sharma", "CosmicIsAryan",
+                        "Amritesh", "Arya VL", "discord.gg", "ko-fi.com", "buymeacoffee", "convx://"]
+              warn = 0
+              for p in walk({".kt", ".xml"}):
+                  t = p.read_text(encoding="utf-8", errors="ignore")
+                  for f in forbid:
+                      if f in t:
+                          print(f"WARN leftover '{f}' in {rel(p)}")
+                          warn += 1
+              print(f"Patch finished: {len(LOG)} action(s), {warn} warning(s).")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Set Gradle memory
+        run: |
+          echo "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" >> gradle.properties
+          echo "kotlin.daemon.jvmargs=-Xmx6g" >> gradle.properties
+          echo "org.gradle.parallel=true" >> gradle.properties
+          echo "org.gradle.caching=true" >> gradle.properties
+
+      - name: Build release APK
+        run: ./gradlew :app:assembleUniversalGmsRelease --stacktrace
+
+      - name: Sign release APK with debug key
+        run: |
+          APK=$(find app/build/outputs/apk -name "*.apk" -path "*release*" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No release APK found"
+            find app/build/outputs/apk -name "*.apk" || true
+            exit 1
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p output
+          "$BT/zipalign" -f -p 4 "$APK" output/aligned.apk
+          "$BT/apksigner" sign \
+            --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out output/UltronX-release.apk \
+            output/aligned.apk
+          rm -f output/aligned.apk
+          ls -lh output
+
+      - name: Upload UltronX-APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltronX-APK
+          path: output/UltronX-release.apk
+          retention-days: 14
